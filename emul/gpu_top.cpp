@@ -334,12 +334,10 @@ int GpuTop::step() {
                     cur_pc, ins, cls, cond, dst, src, flags());
     }
 
-    // Проверка ошибки канала (pe_page_ovf -> halt_code = 2)
-    if (any_ch_error()) {
-        halted_    = true;
-        halt_code_ = 2;
-        return 1;
-    }
+    // Page overflow halts only on a DATA access inside the clip window
+    // (read_special / write_special, halt_code = 2), as ch_top.ovf_hit in the
+    // RTL. A channel left outside the page (for example at a negative,
+    // clipped position) is not an error by itself.
 
     bool cond_ok       = CoreAlu::check_cond(cond, flags());
     bool branch_taken  = false;
