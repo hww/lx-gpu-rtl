@@ -474,6 +474,38 @@ static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const 
     return res.ok;
 }
 
+// --- Рекурсивное разворачивание .include "path" относительно директории текущего файла ----
+static inline bool asm_expand_includes(const std::string& path,
+                                       std::vector<std::string>& out_lines,
+                                       int depth = 0) {
+    if (depth > 16) {
+        fprintf(stderr, "asm: .include depth limit exceeded in %s\n", path.c_str());
+        return false;
+    }
+    std::ifstream in(path);
+    if (!in) {
+        fprintf(stderr, "asm: cannot open %s\n", path.c_str());
+        return false;
+    }
+    size_t slash = path.find_last_of("/\\");
+    std::string base_dir = (slash == std::string::npos) ? "" : path.substr(0, slash + 1);
+
+    std::string raw;
+    while (std::getline(in, raw)) {
+        std::string trimmed = asm_trim(asm_strip_comment(raw));
+        if (trimmed.size() >= 8 && asm_upper(trimmed.substr(0, 8)) == ".INCLUDE") {
+            std::string arg = asm_trim(trimmed.substr(8));
+            if (arg.size() >= 2 && arg.front() == '"' && arg.back() == '"') {
+                arg = arg.substr(1, arg.size() - 2);
+            }
+            if (!asm_expand_includes(base_dir + arg, out_lines, depth + 1)) return false;
+        } else {
+            out_lines.push_back(raw);
+        }
+    }
+    return true;
+}
+
 // ---------- public API (unchanged signatures) ----------
 // Lines -> words. Empty vector on error. Leading .org padding is kept.
 static inline std::vector<uint32_t> asm_assemble(const std::vector<std::string>& lines,
@@ -505,11 +537,8 @@ static inline uint32_t asm_line(const std::string& raw, std::map<std::string, in
 // .asm file -> words. A leading ".org N" is stripped: the returned words
 // start at address N and *out_org receives N (also for N = 0).
 static inline std::vector<uint32_t> asm_assemble_file(const char* path, uint16_t* out_org = nullptr) {
-    std::ifstream in(path);
-    if (!in) { fprintf(stderr, "asm: cannot open %s\n", path); return {}; }
     std::vector<std::string> lines;
-    std::string s;
-    while (std::getline(in, s)) lines.push_back(s);
+    if (!asm_expand_includes(path, lines)) return {};
 
     AsmResult r;
     if (!asm_assemble_ex(lines, path, r)) return {};
