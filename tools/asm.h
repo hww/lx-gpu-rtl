@@ -25,6 +25,7 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 // ---------- string utils ----------
@@ -88,15 +89,33 @@ static inline long asm_parse_int(const std::string& s) {
 }
 
 // ---------- diagnostics ----------
+// include_sites contains the chain of include directives, from the root file
+// to the file that directly included this source file.
+struct AsmSourceLoc {
+    std::string file;
+    int line = 0;
+    std::vector<std::pair<std::string, int>> include_sites;
+};
+
 struct AsmCtx {
     const char*                     file  = "<asm>";
     FILE*                           err   = stderr;     // nullptr = silent
     const std::vector<std::string>* lines = nullptr;
-    int                             cur_line = 0;
+    const std::vector<AsmSourceLoc>* sources = nullptr;
+    int                             cur_line = 0;       // 1-based expanded-line index
     int                             errors   = 0;
     std::map<std::string, int>      labels;
     std::map<std::string, int>      label_line;
 };
+
+static inline void asm_print_include_trace(FILE* err,
+        const std::vector<std::pair<std::string, int>>& sites) {
+    for (size_t i = 0; i < sites.size(); ++i) {
+        const auto& site = sites[i];
+        fprintf(err, "%s%s:%d%s\n", i ? "                 from " : "In file included from ",
+                site.first.c_str(), site.second, i + 1 == sites.size() ? ":" : ",");
+    }
+}
 
 static inline void asm_error(AsmCtx& cx, const char* fmt, ...) {
     cx.errors++;
@@ -106,7 +125,17 @@ static inline void asm_error(AsmCtx& cx, const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
-    fprintf(cx.err, "%s:%d: error: %s\n", cx.file, cx.cur_line, msg);
+
+    std::string file = cx.file ? cx.file : "<asm>";
+    int line = cx.cur_line;
+    const AsmSourceLoc* src = nullptr;
+    if (cx.sources && cx.cur_line >= 1 && cx.cur_line <= (int)cx.sources->size()) {
+        src = &(*cx.sources)[cx.cur_line - 1];
+        file = src->file;
+        line = src->line;
+        asm_print_include_trace(cx.err, src->include_sites);
+    }
+    fprintf(cx.err, "%s:%d: error: %s\n", file.c_str(), line, msg);
     if (cx.lines && cx.cur_line >= 1 && cx.cur_line <= (int)cx.lines->size()) {
         std::string s = asm_trim(asm_strip_comment((*cx.lines)[cx.cur_line - 1]));
         fprintf(cx.err, "    | %s\n", s.c_str());
@@ -371,11 +400,13 @@ struct AsmLine {
 
 // err = nullptr silences the diagnostics (used by tests).
 static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const char* name,
-                                   AsmResult& res, FILE* err = stderr) {
+                                   AsmResult& res, FILE* err = stderr,
+                                   const std::vector<AsmSourceLoc>* sources = nullptr) {
     AsmCtx cx;
     cx.file  = name;
     cx.err   = err;
     cx.lines = &lines;
+    cx.sources = sources;
     res = AsmResult();
 
     std::vector<AsmLine> prog;
@@ -474,36 +505,77 @@ static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const 
     return res.ok;
 }
 
-// --- Рекурсивное разворачивание .include "path" относительно директории текущего файла ----
-static inline bool asm_expand_includes(const std::string& path,
-                                       std::vector<std::string>& out_lines,
-                                       int depth = 0) {
+// --- Recursive .include expansion. Every emitted line keeps its original
+// file/line and the include chain needed for C/C++-style diagnostics. ---
+static inline bool asm_expand_includes_impl(
+        const std::string& path,
+        std::vector<std::string>& out_lines,
+        std::vector<AsmSourceLoc>& out_sources,
+        const std::vector<std::pair<std::string, int>>& include_sites,
+        int depth) {
     if (depth > 16) {
-        fprintf(stderr, "asm: .include depth limit exceeded in %s\n", path.c_str());
+        asm_print_include_trace(stderr, include_sites);
+        fprintf(stderr, "%s: error: .include depth limit exceeded\n", path.c_str());
         return false;
     }
     std::ifstream in(path);
     if (!in) {
-        fprintf(stderr, "asm: cannot open %s\n", path.c_str());
+        asm_print_include_trace(stderr, include_sites);
+        fprintf(stderr, "%s: error: cannot open included file\n", path.c_str());
         return false;
     }
+
     size_t slash = path.find_last_of("/\\");
     std::string base_dir = (slash == std::string::npos) ? "" : path.substr(0, slash + 1);
-
     std::string raw;
-    while (std::getline(in, raw)) {
-        std::string trimmed = asm_trim(asm_strip_comment(raw));
-        if (trimmed.size() >= 8 && asm_upper(trimmed.substr(0, 8)) == ".INCLUDE") {
-            std::string arg = asm_trim(trimmed.substr(8));
-            if (arg.size() >= 2 && arg.front() == '"' && arg.back() == '"') {
-                arg = arg.substr(1, arg.size() - 2);
+    int line_no = 0;
+        while (std::getline(in, raw)) {
+        ++line_no;
+        std::vector<std::string> labs;
+        bool bad = false;
+        std::string body = asm_peel_labels(raw, labs, bad);
+
+        if (!bad && body.size() >= 8 && asm_upper(body.substr(0, 8)) == ".INCLUDE" &&
+            (body.size() == 8 || isspace((unsigned char)body[8]) || body[8] == '"')) {
+            // Если перед .include были метки, сохраняем их как отдельную строку
+            if (!labs.empty()) {
+                std::string lab_line;
+                for (const auto& l : labs) lab_line += l + ": ";
+                out_lines.push_back(lab_line);
+                AsmSourceLoc loc;
+                loc.file = path;
+                loc.line = line_no;
+                loc.include_sites = include_sites;
+                out_sources.push_back(loc);
             }
-            if (!asm_expand_includes(base_dir + arg, out_lines, depth + 1)) return false;
+
+            std::string arg = asm_trim(body.substr(8));
+            if (arg.size() >= 2 && arg.front() == '"' && arg.back() == '"')
+                arg = arg.substr(1, arg.size() - 2);
+
+            auto child_sites = include_sites;
+            child_sites.push_back({path, line_no});
+            if (!asm_expand_includes_impl(base_dir + arg, out_lines, out_sources,
+                                          child_sites, depth + 1))
+                return false;
         } else {
             out_lines.push_back(raw);
+            AsmSourceLoc loc;
+            loc.file = path;
+            loc.line = line_no;
+            loc.include_sites = include_sites;
+            out_sources.push_back(loc);
         }
     }
     return true;
+}
+
+// Compatibility overload: expands text only, as before.
+static inline bool asm_expand_includes(const std::string& path,
+                                       std::vector<std::string>& out_lines,
+                                       int depth = 0) {
+    std::vector<AsmSourceLoc> unused_sources;
+    return asm_expand_includes_impl(path, out_lines, unused_sources, {}, depth);
 }
 
 // ---------- public API (unchanged signatures) ----------
@@ -538,10 +610,11 @@ static inline uint32_t asm_line(const std::string& raw, std::map<std::string, in
 // start at address N and *out_org receives N (also for N = 0).
 static inline std::vector<uint32_t> asm_assemble_file(const char* path, uint16_t* out_org = nullptr) {
     std::vector<std::string> lines;
-    if (!asm_expand_includes(path, lines)) return {};
+    std::vector<AsmSourceLoc> sources;
+    if (!asm_expand_includes_impl(path, lines, sources, {}, 0)) return {};
 
     AsmResult r;
-    if (!asm_assemble_ex(lines, path, r)) return {};
+    if (!asm_assemble_ex(lines, path, r, stderr, &sources)) return {};
 
     if (r.first_org >= 0) {
         if ((size_t)r.first_org >= r.words.size()) {
