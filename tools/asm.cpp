@@ -1,8 +1,3 @@
-// tools/asm.cpp — CLI: asm file.asm [-c array_name | -z label_name]
-#include "asm.h"
-#include <cstdio>
-#include <cstring>
-
 // tools/asm.cpp — CLI: asm file.asm [-c array_name | -z label_name] [-e entry_addr]
 #include "asm.h"
 #include <cstdio>
@@ -70,7 +65,7 @@ int main(int argc, char** argv) {
     const char* base = slash ? slash + 1 : src;
 
     if (c_name) {
-        printf("/* generado desde %s: %zu instrucciones (load=0x%04X, entry=0x%04X) */\n",
+        printf("/* generated from %s: %zu instructions (load=0x%04X, entry=0x%04X) */\n",
                base, words.size(), org, entry);
         printf("static const uint16_t %s[%zu] = {\n", c_name, pk.size());
         for (size_t i = 0; i < pk.size(); i += 8) {
@@ -82,7 +77,7 @@ int main(int argc, char** argv) {
         }
         printf("};\n");
     } else {
-        printf("; generado desde %s: %zu instrucciones (load=0x%04X, entry=0x%04X)\n",
+        printf("; generated from %s: %zu instructions (load=0x%04X, entry=0x%04X)\n",
                base, words.size(), org, entry);
         printf("%s:\n", z_name);
         for (size_t i = 0; i < pk.size(); i += 8) {
