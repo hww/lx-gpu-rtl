@@ -97,6 +97,15 @@ struct AsmSourceLoc {
     std::vector<std::pair<std::string, int>> include_sites;
 };
 
+// A symbol that can be exported to .inc / .h.
+struct AsmSym {
+    enum Kind { LABEL, CONST } kind = LABEL;
+    long long value      = 0;      // address (LABEL) or value (CONST)
+    bool      is_public  = false;
+    bool      is_jumptab = false;  // name began with "__"
+    int       line       = 0;      // for diagnostics
+};
+
 struct AsmCtx {
     const char*                     file  = "<asm>";
     FILE*                           err   = stderr;     // nullptr = silent
@@ -106,6 +115,7 @@ struct AsmCtx {
     int                             errors   = 0;
     std::map<std::string, int>      labels;
     std::map<std::string, int>      label_line;
+    std::map<std::string, AsmSym>   symbols;            // all named symbols (labels + .equ)
 };
 
 static inline void asm_print_include_trace(FILE* err,
@@ -151,6 +161,15 @@ static inline bool asm_is_ident(const std::string& s) {
     return true;
 }
 
+// A leading '_' makes a symbol public even outside a .public section.
+static inline bool asm_is_public_name(const std::string& n) {
+    return !n.empty() && n[0] == '_';
+}
+// A leading "__" marks a jump-table symbol (exported to .h with one '_' kept).
+static inline bool asm_is_jumptab_name(const std::string& n) {
+    return n.size() >= 2 && n[0] == '_' && n[1] == '_';
+}
+
 // Strips the comment and any leading "label:" prefixes. bad = a ':' was found
 // that does not follow an identifier.
 static inline std::string asm_peel_labels(const std::string& raw,
@@ -174,9 +193,11 @@ static inline bool asm_eval(AsmCtx& cx, const std::string& tok, long long& v) {
     if (asm_parse_num(t, v)) return true;
     if (asm_is_ident(t)) {
         auto it = cx.labels.find(t);
-        if (it == cx.labels.end()) { asm_error(cx, "undefined label '%s'", t.c_str()); return false; }
-        v = it->second;
-        return true;
+        if (it != cx.labels.end()) { v = it->second; return true; }
+        auto si = cx.symbols.find(t);
+        if (si != cx.symbols.end()) { v = si->second.value; return true; }
+        asm_error(cx, "undefined symbol '%s'", t.c_str());
+        return false;
     }
     asm_error(cx, "bad number '%s'", t.c_str());
     return false;
@@ -385,17 +406,20 @@ static inline bool asm_insn(AsmCtx& cx, const std::string& body_in, uint32_t& ou
 
 // ---------- whole program ----------
 struct AsmResult {
-    std::vector<uint32_t> words;     // starts at address 0 (padded by .org)
-    int                   first_org = -1;   // value of a leading .org, -1 if none
-    bool                  ok = false;
+    std::vector<uint32_t>         words;     // starts at address 0 (padded by .org)
+    std::map<std::string, AsmSym> symbols;   // labels + .equ, with visibility
+    int                           first_org = -1;   // value of a leading .org, -1 if none
+    bool                          ok = false;
 };
 
 struct AsmLine {
-    enum Kind { INSN, WORD, ORG } kind = INSN;
+    enum Kind { INSN, WORD, ORG, EQU } kind = INSN;
     int         no = 0;
     int         pc = 0;
     long long   org = 0;
     std::string body;
+    std::string name;       // for EQU: constant name
+    bool        pub = false; // for EQU: visibility at declaration point
 };
 
 // err = nullptr silences the diagnostics (used by tests).
@@ -414,24 +438,109 @@ static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const 
     bool rom_reported = false;
 
     // ---- pass 1: labels, directives, addresses ----
+    // ---- pass 1: labels, directives, addresses ----
+    enum Vis { VIS_PRIVATE, VIS_PUBLIC };
+    Vis vis = VIS_PRIVATE;
+    std::string prev_file;
+
+    // Reject duplicate names and clashes with registers / mnemonics.
+    auto check_name_free = [&](const std::string& nm) -> bool {
+        if (isa::reg_code(asm_upper(nm)) >= 0 || isa::alu_code(asm_upper(nm)) >= 0) {
+            asm_error(cx, "symbol '%s' clashes with a register or mnemonic", nm.c_str());
+            return false;
+        }
+        auto si = cx.symbols.find(nm);
+        if (si != cx.symbols.end()) {
+            asm_error(cx, "symbol '%s' already defined at line %d", nm.c_str(), si->second.line);
+            return false;
+        }
+        return true;
+    };
+
+    auto add_symbol = [&](const std::string& nm, AsmSym::Kind kind,
+                          long long value, bool forced_public) {
+        AsmSym s;
+        s.kind       = kind;
+        s.value      = value;
+        s.is_public  = forced_public || (vis == VIS_PUBLIC) || asm_is_public_name(nm);
+        s.is_jumptab = asm_is_jumptab_name(nm);
+        s.line       = cx.cur_line;
+        cx.symbols[nm] = s;
+        if (kind == AsmSym::LABEL) cx.label_line[nm] = cx.cur_line;
+    };
+
     for (size_t n = 0; n < lines.size(); n++) {
         cx.cur_line = (int)n + 1;
+
+        // Visibility is local to a file: reset when the source file changes
+        // (including on return from an .include).
+        std::string cur_file = cx.sources ? (*cx.sources)[n].file : std::string(name ? name : "<asm>");
+        if (cur_file != prev_file) { vis = VIS_PRIVATE; prev_file = cur_file; }
+
         std::vector<std::string> labs;
         bool bad = false;
         std::string body = asm_peel_labels(lines[n], labs, bad);
         if (bad) asm_error(cx, "':' must follow a label name");
-
-        for (auto& l : labs) {
-            if (isa::reg_code(asm_upper(l)) >= 0 || isa::alu_code(asm_upper(l)) >= 0) {
-                asm_error(cx, "label '%s' clashes with a register or mnemonic", l.c_str());
-            } else if (cx.labels.count(l)) {
-                asm_error(cx, "label '%s' already defined at line %d", l.c_str(), cx.label_line[l]);
-            } else {
-                cx.labels[l]     = pc;
-                cx.label_line[l] = cx.cur_line;
+        if (body.empty()) {
+            // Labels on a bare line are ordinary LABELs at the current PC.
+            for (auto& l : labs) {
+                if (!check_name_free(l)) continue;
+                cx.labels[l] = pc;
+                add_symbol(l, AsmSym::LABEL, pc, false);
             }
+            continue;
         }
-        if (bad || body.empty()) continue;
+
+        // Directives that must be recognised *before* labels are registered:
+        // .equ takes its name from the peeled labels; .public/.private change
+        // the current visibility.
+        bool is_equ = false;
+        std::string dir_name;
+        if (body[0] == '.') {
+            size_t sp = body.find_first_of(" \t");
+            dir_name = asm_upper(sp == std::string::npos ? body : body.substr(0, sp));
+            if (dir_name == ".EQU") is_equ = true;
+        }
+
+        if (dir_name == ".PUBLIC") {
+            if (!labs.empty()) asm_error(cx, ".public cannot have a label");
+            std::string arg = asm_trim(body.substr(7));
+            if (!arg.empty()) asm_error(cx, ".public takes no argument");
+            vis = VIS_PUBLIC;
+            continue;
+        }
+        if (dir_name == ".PRIVATE") {
+            if (!labs.empty()) asm_error(cx, ".private cannot have a label");
+            std::string arg = asm_trim(body.substr(8));
+            if (!arg.empty()) asm_error(cx, ".private takes no argument");
+            vis = VIS_PRIVATE;
+            continue;
+        }
+
+        if (is_equ) {
+            if (labs.size() != 1) {
+                asm_error(cx, ".equ needs exactly one name before it");
+                continue;
+            }
+            const std::string& nm = labs[0];
+            if (!check_name_free(nm)) continue;
+            AsmLine L;
+            L.no   = cx.cur_line;
+            L.pc   = pc;
+            L.kind = AsmLine::EQU;
+            L.name = nm;
+            L.body = body;   // ".equ <value>"
+            L.pub  = (vis == VIS_PUBLIC) || asm_is_public_name(nm);
+            prog.push_back(L);
+            continue;
+        }
+
+        // Ordinary line: labels attach to the current PC.
+        for (auto& l : labs) {
+            if (!check_name_free(l)) continue;
+            cx.labels[l] = pc;
+            add_symbol(l, AsmSym::LABEL, pc, false);
+        }
 
         AsmLine L;
         L.no = cx.cur_line; L.pc = pc; L.body = body;
@@ -497,9 +606,31 @@ static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const 
             res.words.push_back(w);
             break;
         }
+        case AsmLine::EQU: {
+            // Do NOT set seen_content: .equ does not emit a word and must not
+            // make a subsequent .org count as "not first".
+            size_t sp = L.body.find_first_of(" \t");
+            std::string val = (sp == std::string::npos) ? "" : asm_trim(L.body.substr(sp + 1));
+            if (val.empty()) { asm_error(cx, ".equ needs a value"); break; }
+            long long v;
+            if (!asm_eval(cx, val, v)) break;
+            if (v < -2147483648LL || v > 4294967295LL) {
+                asm_error(cx, ".equ value %lld does not fit 32 bits", v);
+                break;
+            }
+            AsmSym s;
+            s.kind       = AsmSym::CONST;
+            s.value      = v;
+            s.is_public  = L.pub;
+            s.is_jumptab = asm_is_jumptab_name(L.name);
+            s.line       = L.no;
+            cx.symbols[L.name] = s;
+            break;
+        }        
         }
     }
 
+    res.symbols = cx.symbols;
     res.ok = (cx.errors == 0);
     if (!res.ok && err) fprintf(err, "%s: %d error(s)\n", name, cx.errors);
     return res.ok;
@@ -606,23 +737,114 @@ static inline uint32_t asm_line(const std::string& raw, std::map<std::string, in
     return w;
 }
 
-// .asm file -> words. A leading ".org N" is stripped: the returned words
-// start at address N and *out_org receives N (also for N = 0).
-static inline std::vector<uint32_t> asm_assemble_file(const char* path, uint16_t* out_org = nullptr) {
+// ---------------------------------------------------------------------------
+// Symbol export (.inc and .h)
+// ---------------------------------------------------------------------------
+// .inc: `name equ value`, names as-is (_func, __jumptab, _IMM).
+// .h:   `constexpr uint16_t <name'> = value;` where <name'> has exactly one
+//       leading '_' stripped (_func -> func, __jumptab -> _jumptab, _IMM -> IMM).
+//       Public only. Private symbols are not emitted.
+
+static inline std::string asm_h_public_name(const std::string& n) {
+    // Strip exactly one leading '_' (matches the Mach-O `_foo` <-> `foo` rule
+    // that the existing C side already relies on).
+    if (!n.empty() && n[0] == '_') return n.substr(1);
+    return n;
+}
+
+static inline void asm_emit_inc(FILE* out,
+                                const std::map<std::string, AsmSym>& syms,
+                                const char* src_name) {
+    fprintf(out, "; AUTO-GENERATED FILE - DO NOT EDIT MANUALLY!\n");
+    fprintf(out, "; from %s\n\n", src_name ? src_name : "<asm>");
+    for (const auto& kv : syms) {
+        const AsmSym& s = kv.second;
+        if (!s.is_public) continue;
+        if (s.value >= 0)
+            fprintf(out, "%-24s equ 0x%04llX\n", kv.first.c_str(), (unsigned long long)s.value);
+        else
+            fprintf(out, "%-24s equ %lld\n", kv.first.c_str(), s.value);
+    }
+}
+
+// C-only header. SDCC rejects <cstdint>, constexpr and namespace, so emit
+// plain #defines guarded by an include guard. `ns` is accepted for API
+// compatibility but ignored: C has no namespaces.
+static inline void asm_emit_h(FILE* out,
+                              const std::map<std::string, AsmSym>& syms,
+                              const char* src_name,
+                              const char* /*ns*/) {
+    // Build an include guard from the source file name, e.g.
+    // "gpu/main.asm" -> "GPU_MAIN_ASM_H".
+    std::string guard;
+    const char* s = src_name ? src_name : "asm";
+    for (const char* p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        guard += (isalnum(c) ? (char)toupper(c) : '_');
+    }
+    guard += "_H";
+
+    fprintf(out, "/* AUTO-GENERATED FILE - DO NOT EDIT MANUALLY! */\n");
+    fprintf(out, "/* from %s */\n", src_name ? src_name : "<asm>");
+    fprintf(out, "#ifndef %s\n", guard.c_str());
+    fprintf(out, "#define %s\n\n", guard.c_str());
+    for (const auto& kv : syms) {
+        const AsmSym& sym = kv.second;
+        if (!sym.is_public) continue;
+        std::string hn = asm_h_public_name(kv.first);
+        if (sym.value >= 0)
+            fprintf(out, "#define %-24s 0x%04llX\n",
+                    hn.c_str(), (unsigned long long)sym.value);
+        else
+            fprintf(out, "#define %-24s %lld\n", hn.c_str(), sym.value);
+    }
+    fprintf(out, "\n#endif /* %s */\n", guard.c_str());
+}
+
+// Full result of assembling a file: words (post-.org strip) plus the symbol
+// table (labels and .equ constants, public and private).
+struct AsmFileResult {
+    std::vector<uint32_t>             words;
+    std::map<std::string, AsmSym>     symbols;
+    uint16_t                          org = 0;
+    bool                              ok  = false;
+};
+
+// .asm file -> { words, symbols }. A leading ".org N" is stripped: words
+// start at address N and res.org receives N (also for N = 0).
+static inline bool asm_assemble_file_ex(const char* path, AsmFileResult& res) {
+    res = AsmFileResult();
     std::vector<std::string> lines;
     std::vector<AsmSourceLoc> sources;
-    if (!asm_expand_includes_impl(path, lines, sources, {}, 0)) return {};
+    if (!asm_expand_includes_impl(path, lines, sources, {}, 0)) return false;
 
     AsmResult r;
-    if (!asm_assemble_ex(lines, path, r, stderr, &sources)) return {};
+    if (!asm_assemble_ex(lines, path, r, stderr, &sources)) return false;
+
+    // The symbol table is filled by asm_assemble_ex into cx.symbols, but
+    // AsmResult does not carry it yet. We re-read it from a fresh context:
+    // simplest is to make asm_assemble_ex fill AsmResult::symbols too.
+    // (See the AsmResult change below.)
+    res.symbols = r.symbols;
+    res.org     = 0;
+    res.words   = r.words;
 
     if (r.first_org >= 0) {
         if ((size_t)r.first_org >= r.words.size()) {
             fprintf(stderr, "%s: error: no code after .org 0x%X\n", path, r.first_org);
-            return {};
+            return false;
         }
-        if (out_org) *out_org = (uint16_t)r.first_org;
-        r.words.erase(r.words.begin(), r.words.begin() + r.first_org);
+        res.org = (uint16_t)r.first_org;
+        res.words.erase(res.words.begin(), res.words.begin() + r.first_org);
     }
+    res.ok = true;
+    return true;
+}
+
+// Backward-compatible wrapper.
+static inline std::vector<uint32_t> asm_assemble_file(const char* path, uint16_t* out_org = nullptr) {
+    AsmFileResult r;
+    if (!asm_assemble_file_ex(path, r)) return {};
+    if (out_org) *out_org = r.org;
     return r.words;
 }

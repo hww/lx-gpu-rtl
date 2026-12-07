@@ -7,6 +7,9 @@ int main(int argc, char** argv) {
     const char* src = nullptr;
     const char* c_name = nullptr;
     const char* z_name = nullptr;
+    const char* syms_inc = nullptr;   // -sz <file>: emit .inc with symbols
+    const char* syms_h   = nullptr;   // -sc <file>: emit .h with symbols
+    const char* syms_ns  = nullptr;   // -n <namespace>: namespace for .h
     long long custom_entry = -1;
 
     for (int i = 1; i < argc; ++i) {
@@ -14,6 +17,12 @@ int main(int argc, char** argv) {
             c_name = argv[++i];
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
             z_name = argv[++i];
+        } else if (strcmp(argv[i], "-sz") == 0 && i + 1 < argc) {
+            syms_inc = argv[++i];
+        } else if (strcmp(argv[i], "-sc") == 0 && i + 1 < argc) {
+            syms_h = argv[++i];
+        } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
+            syms_ns = argv[++i];
         } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
             if (!asm_parse_num(argv[++i], custom_entry) || custom_entry < 0 || custom_entry > 0xFFFF) {
                 fprintf(stderr, "error: invalid -e entry address\n");
@@ -22,19 +31,29 @@ int main(int argc, char** argv) {
         } else if (!src) {
             src = argv[i];
         } else {
-            fprintf(stderr, "usage: %s file.asm [-c array_name | -z label_name] [-e entry_addr]\n", argv[0]);
+            fprintf(stderr, "usage: %s file.asm [-c array_name | -z label_name] "
+                            "[-sz syms.inc] [-sc syms.h] [-n ns] [-e entry_addr]\n", argv[0]);
             return 1;
         }
     }
 
     if (!src || (c_name && z_name)) {
-        fprintf(stderr, "usage: %s file.asm [-c array_name | -z label_name] [-e entry_addr]\n", argv[0]);
+        fprintf(stderr, "usage: %s file.asm [-c array_name | -z label_name] "
+                        "[-sz syms.inc] [-sc syms.h] [-n ns] [-e entry_addr]\n", argv[0]);
         return 1;
     }
 
-    uint16_t org = 0x20;
-    auto words = asm_assemble_file(src, &org);
-    if (words.empty()) return 1;
+    // Symbol-only mode: -sz/-sc without -c/-z/-e means "assemble, emit
+    // symbols, don't print the hex". Plain `asm file.asm` still prints hex.
+    bool symbols_only = (syms_inc || syms_h) && !c_name && !z_name && custom_entry < 0;
+
+    AsmFileResult fr;
+    if (!asm_assemble_file_ex(src, fr)) return 1;
+    uint16_t org = fr.org ? fr.org : 0x20;   // 0 is valid, but default is 0x20
+    // asm_assemble_file_ex sets fr.org = 0 if there was no .org; keep the
+    // historical default of 0x20 for the hex/array path.
+    if (fr.org == 0) org = 0x20;
+    auto& words = fr.words;
 
     constexpr size_t MAX_ROM_WORDS = 4096;
     if (org >= MAX_ROM_WORDS || (size_t)org + words.size() > MAX_ROM_WORDS) {
@@ -44,8 +63,24 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Emit symbol files first (independent of the hex / array output).
+    if (syms_inc) {
+        FILE* f = fopen(syms_inc, "w");
+        if (!f) { fprintf(stderr, "error: cannot create '%s'\n", syms_inc); return 1; }
+        asm_emit_inc(f, fr.symbols, src);
+        fclose(f);
+    }
+    if (syms_h) {
+        FILE* f = fopen(syms_h, "w");
+        if (!f) { fprintf(stderr, "error: cannot create '%s'\n", syms_h); return 1; }
+        asm_emit_h(f, fr.symbols, src, syms_ns);
+        fclose(f);
+    }
+
     if (!c_name && !z_name) {
-        for (auto w : words) printf("%08X\n", w);
+        if (!symbols_only) {
+            for (auto w : words) printf("%08X\n", w);
+        }
         return 0;
     }
 
