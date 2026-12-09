@@ -404,6 +404,67 @@ static inline bool asm_insn(AsmCtx& cx, const std::string& body_in, uint32_t& ou
     return true;
 }
 
+// Разделяет список аргументов по запятой, игнорируя запятые внутри "..."
+static inline std::vector<std::string> asm_split_args(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_str = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char ch = s[i];
+        if (ch == '"' && (i == 0 || s[i - 1] != '\\')) {
+            in_str = !in_str;
+            cur += ch;
+        } else if (ch == ',' && !in_str) {
+            out.push_back(cur);
+            cur.clear();
+        } else {
+            cur += ch;
+        }
+    }
+    out.push_back(cur);
+    return out;
+}
+
+// Разворачивает аргументы .db (числа/метки и строки "...") в массив байтов.
+// Если cx != nullptr, проверяет значения и пишет ошибки; иначе только считает размер.
+static inline bool asm_parse_db_items(AsmCtx* cx, const std::string& arg, std::vector<uint8_t>& bytes) {
+    auto items = asm_split_args(arg);
+    for (const auto& raw_item : items) {
+        std::string item = asm_trim(raw_item);
+        if (item.empty()) {
+            if (cx) asm_error(*cx, "empty value in .db");
+            return false;
+        }
+        if (item.size() >= 2 && item.front() == '"' && item.back() == '"') {
+            for (size_t i = 1; i + 1 < item.size(); ++i) {
+                char c = item[i];
+                if (c == '\\' && i + 2 < item.size()) {
+                    char next = item[++i];
+                    if (next == 'n') c = '\n';
+                    else if (next == 'r') c = '\r';
+                    else if (next == 't') c = '\t';
+                    else if (next == '0') c = '\0';
+                    else c = next;
+                }
+                bytes.push_back((uint8_t)c);
+            }
+        } else {
+            if (cx) {
+                long long v;
+                if (!asm_eval(*cx, item, v)) return false;
+                if (v < -128 || v > 255) {
+                    asm_error(*cx, ".db value %lld does not fit 8 bits (-128..255)", v);
+                    return false;
+                }
+                bytes.push_back((uint8_t)(v & 0xFF));
+            } else {
+                bytes.push_back(0); // на 1-м проходе важен только подсчёт длины
+            }
+        }
+    }
+    return true;
+}
+
 // ---------- whole program ----------
 struct AsmResult {
     std::vector<uint32_t>         words;     // starts at address 0 (padded by .org)
@@ -413,7 +474,7 @@ struct AsmResult {
 };
 
 struct AsmLine {
-    enum Kind { INSN, WORD, ORG, EQU } kind = INSN;
+    enum Kind { INSN, WORD, DW, DB, ORG, EQU } kind = INSN;
     int         no = 0;
     int         pc = 0;
     long long   org = 0;
@@ -556,9 +617,31 @@ static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const 
                 else if (v < pc)
                     asm_error(cx, "backwards .org 0x%llX (current address is 0x%X)", v, pc);
                 else { L.kind = AsmLine::ORG; L.org = v; pc = (int)v; prog.push_back(L); }
-            } else if (dir == ".WORD") {
-                if (arg.empty()) asm_error(cx, ".word needs at least one value");
+            } else if (dir == ".WORD" || dir == ".DD") {
+                if (arg.empty()) asm_error(cx, "%s needs at least one value", dir.c_str());
                 else { L.kind = AsmLine::WORD; pc += (int)asm_split(arg, ',').size(); prog.push_back(L); }
+            } else if (dir == ".DW") {
+                if (arg.empty()) asm_error(cx, ".dw needs at least one value");
+                else {
+                    size_t n = asm_split(arg, ',').size();
+                    L.kind = AsmLine::DW;
+                    pc += (int)((n + 1) / 2); // 2 полуслова на одно 32-битное слово ROM
+                    prog.push_back(L);
+                }
+            } else if (dir == ".DB") {
+                if (arg.empty()) asm_error(cx, ".db needs at least one value");
+                else {
+                    std::vector<uint8_t> tmp;
+                    if (!asm_parse_db_items(&cx, arg, tmp)) {
+                        // ошибка уже зафиксирована в cx
+                    } else if (tmp.empty()) {
+                        asm_error(cx, ".db produced 0 bytes");
+                    } else {
+                        L.kind = AsmLine::DB;
+                        pc += (int)((tmp.size() + 3) / 4); // 4 байта на слово ROM
+                        prog.push_back(L);
+                    }
+                }
             } else {
                 asm_error(cx, "unknown directive '%s'", dir.c_str());
             }
@@ -599,6 +682,44 @@ static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const 
             }
             break;
         }
+        case AsmLine::DW: {
+            seen_content = true;
+            size_t sp = L.body.find_first_of(" \t");
+            auto items = asm_split(asm_trim(L.body.substr(sp)), ',');
+            std::vector<uint16_t> hwords;
+            for (auto& item : items) {
+                long long v;
+                if (asm_trim(item).empty()) { asm_error(cx, "empty value in .dw"); hwords.push_back(0); continue; }
+                if (!asm_eval(cx, item, v)) { hwords.push_back(0); continue; }
+                if (v < -32768LL || v > 65535LL) {
+                    asm_error(cx, ".dw value %lld does not fit 16 bits (-32768..65535)", v);
+                    hwords.push_back(0);
+                    continue;
+                }
+                hwords.push_back((uint16_t)(v & 0xFFFFLL));
+            }
+            for (size_t i = 0; i < hwords.size(); i += 2) {
+                uint32_t lo = hwords[i];
+                uint32_t hi = (i + 1 < hwords.size()) ? hwords[i + 1] : 0;
+                res.words.push_back(lo | (hi << 16));
+            }
+            break;
+        }
+        case AsmLine::DB: {
+            seen_content = true;
+            size_t sp = L.body.find_first_of(" \t");
+            std::string arg = asm_trim(L.body.substr(sp));
+            std::vector<uint8_t> bytes;
+            asm_parse_db_items(&cx, arg, bytes);
+            for (size_t i = 0; i < bytes.size(); i += 4) {
+                uint32_t w = 0;
+                for (size_t b = 0; b < 4 && (i + b) < bytes.size(); ++b) {
+                    w |= ((uint32_t)bytes[i + b]) << (b * 8);
+                }
+                res.words.push_back(w);
+            }
+            break;
+        }        
         case AsmLine::INSN: {
             seen_content = true;
             uint32_t w = 0;
