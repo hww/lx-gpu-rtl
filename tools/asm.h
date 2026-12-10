@@ -474,7 +474,7 @@ struct AsmResult {
 };
 
 struct AsmLine {
-    enum Kind { INSN, WORD, DW, DB, ORG, EQU } kind = INSN;
+    enum Kind { INSN, SHL_IMM, WORD, DW, DB, ORG, EQU } kind = INSN;
     int         no = 0;
     int         pc = 0;
     long long   org = 0;
@@ -482,6 +482,62 @@ struct AsmLine {
     std::string name;       // for EQU: constant name
     bool        pub = false; // for EQU: visibility at declaration point
 };
+
+static inline bool asm_parse_shl(AsmCtx* cx, const std::string& body_in,
+                                 std::string& l_pref, std::string& cond_suf,
+                                 std::string& dst_reg, long long& shamt,
+                                 std::string& mods_out) {
+    std::string body = body_in;
+    l_pref.clear();
+    cond_suf.clear();
+
+    // Сохраняем префикс "L " если есть
+    size_t sp = body.find_first_of(" \t");
+    if (sp != std::string::npos) {
+        std::string first = body.substr(0, sp);
+        if (first == "L" || first == "l") {
+            l_pref = "L ";
+            body = asm_trim(body.substr(sp + 1));
+        }
+    }
+
+    sp = body.find_first_of(" \t");
+    std::string head = (sp == std::string::npos) ? body : body.substr(0, sp);
+    std::string rest = (sp == std::string::npos) ? "" : asm_trim(body.substr(sp + 1));
+
+    auto parts = asm_split(head, '.');
+    if (asm_upper(parts[0]) != "SHL") return false;
+
+    for (size_t k = 1; k < parts.size(); ++k) {
+        if (asm_upper(parts[k]) == "L") l_pref = "L ";
+        else cond_suf += "." + parts[k];
+    }
+
+    auto args = asm_split(rest, ',');
+    if (args.size() != 2) {
+        if (cx) asm_error(*cx, "SHL expects 2 operands");
+        return false;
+    }
+    dst_reg = asm_trim(args[0]);
+    std::string op2 = asm_trim(args[1]);
+    mods_out.clear();
+
+    size_t ws = op2.find_first_of(" \t");
+    if (ws != std::string::npos) {
+        mods_out = " " + asm_trim(op2.substr(ws + 1));
+        op2 = op2.substr(0, ws);
+    }
+
+    if (op2.empty() || op2[0] != '#') {
+        if (cx) asm_error(*cx, "SHL requires an immediate shift count (#0..15)");
+        return false;
+    }
+    if (!asm_parse_num(op2.substr(1), shamt) || shamt < 0 || shamt > 15) {
+        if (cx) asm_error(*cx, "SHL shift count must be 0..15");
+        return false;
+    }
+    return true;
+}
 
 // err = nullptr silences the diagnostics (used by tests).
 static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const char* name,
@@ -646,9 +702,27 @@ static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const 
                 asm_error(cx, "unknown directive '%s'", dir.c_str());
             }
         } else {
-            L.kind = AsmLine::INSN;
-            pc += 1;
-            prog.push_back(L);
+            std::string lp, cs, dst, mods;
+            long long sh = 0;
+            // Проверяем, является ли строка командой SHL
+            size_t sp = body.find_first_of(" \t");
+            std::string tok = (sp == std::string::npos) ? body : body.substr(0, sp);
+            if (asm_upper(tok) == "L") {
+                std::string r = (sp == std::string::npos) ? "" : asm_trim(body.substr(sp + 1));
+                size_t sp2 = r.find_first_of(" \t");
+                tok = (sp2 == std::string::npos) ? r : r.substr(0, sp2);
+            }
+            if (asm_upper(asm_split(tok, '.')[0]) == "SHL") {
+                if (asm_parse_shl(&cx, body, lp, cs, dst, sh, mods)) {
+                    L.kind = AsmLine::SHL_IMM;
+                    pc += (sh == 0) ? 1 : 2;
+                    prog.push_back(L);
+                }
+            } else {
+                L.kind = AsmLine::INSN;
+                pc += 1;
+                prog.push_back(L);
+            }
         }
         if (pc > isa::ROM_WORDS && !rom_reported) {
             asm_error(cx, "program does not fit the %d-word ROM", isa::ROM_WORDS);
@@ -747,7 +821,36 @@ static inline bool asm_assemble_ex(const std::vector<std::string>& lines, const 
             s.line       = L.no;
             cx.symbols[L.name] = s;
             break;
-        }        
+        }
+        case AsmLine::SHL_IMM: {
+            seen_content = true;
+            std::string lp, cs, dst, mods;
+            long long sh = 0;
+            asm_parse_shl(&cx, L.body, lp, cs, dst, sh, mods);
+
+            uint32_t w1 = 0, w2 = 0;
+            if (sh == 0) {
+                if (!asm_insn(cx, lp + "MOV" + cs + " " + dst + ", " + dst + mods, w1)) w1 = 0;
+                res.words.push_back(w1);
+            } else if (sh <= 11) {
+                int ror_amt = 16 - (int)sh;
+                unsigned mask = (1u << sh) - 1u;
+                // Первая команда без L и без изменения флагов (!nf), вторая завершает сдвиг
+                if (!asm_insn(cx, "ROR" + cs + " " + dst + ", #" + std::to_string(ror_amt) + " !nf", w1)) w1 = 0;
+                if (!asm_insn(cx, lp + "BIC" + cs + " " + dst + ", #" + std::to_string(mask) + mods, w2)) w2 = 0;
+                res.words.push_back(w1);
+                res.words.push_back(w2);
+            } else {
+                // Для 12..15: сначала обнуляем старшие биты маской (1<<(16-sh))-1, затем ROR
+                int ror_amt = 16 - (int)sh;
+                unsigned mask = (1u << ror_amt) - 1u;
+                if (!asm_insn(cx, "AND" + cs + " " + dst + ", #" + std::to_string(mask) + " !nf", w1)) w1 = 0;
+                if (!asm_insn(cx, lp + "ROR" + cs + " " + dst + ", #" + std::to_string(ror_amt) + mods, w2)) w2 = 0;
+                res.words.push_back(w1);
+                res.words.push_back(w2);
+            }
+            break;
+        }                
         }
     }
 
