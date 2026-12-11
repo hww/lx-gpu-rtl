@@ -29,7 +29,7 @@ gpuprobe — отладочный прогон шейдеров LX-GPU
   --max-steps N                                защита от зацикливания
 
 Адреса памяти: СТРАНИЦА:СМЕЩЕНИЕ = страница*65536 + смещение (как 64К-банк в p3pack).
---load кладёт бинарник (например, ваш p3dual.bnk целиком: --load 0xC6:0=assets/build/p3dual.bnk),
+--load кладёт бинарник (например, ваш p3game.bnk целиком: --load 0xC6:0=assets/build/p3game.bnk),
 --poke кладёт 16-битные слова.
 
 Аргументы шейдера (--args): table, viewport, first, count, param, flags, fb, tpage — то же, что
