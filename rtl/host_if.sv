@@ -102,7 +102,8 @@ module host_if (
             8'd2: wb_dat_o = addr2_r;
             8'd3: wb_dat_o = {6'h0, cmd_r};
             8'd4: wb_dat_o = {gpu_halted_i,
-                              gpu_error_i ? gpu_error_code_i[6:0] : 7'h0};
+                            gpu_error_i,
+                            gpu_halted_i ? gpu_error_code_i[5:0] : 6'h0};
             8'd5: wb_dat_o = gpu_irq_code_i;
             default: wb_dat_o = 8'h00;
         endcase

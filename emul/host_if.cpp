@@ -17,9 +17,10 @@ uint8_t HostIf::read(uint8_t addr) {
         case 2: return addr2_;
         case 3: return cmd_ & 0x03;
         case 4: {
-            uint8_t h   = gpu_.halted() ? 0x80 : 0x00;
-            uint8_t err = gpu_.error() ? (gpu_.halt_code() & 0x7F) : 0x00;
-            return h | err;
+            uint8_t h    = gpu_.halted() ? 0x80 : 0x00;
+            uint8_t err  = gpu_.error()  ? 0x40 : 0x00;
+            uint8_t code = gpu_.halted() ? (gpu_.halt_code() & 0x3F) : 0x00;
+            return h | err | code;
         }
         case 5: {                       // IRQ_CODE: reading acknowledges
             uint8_t code = gpu_.irq_code();
