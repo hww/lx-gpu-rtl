@@ -15,7 +15,7 @@ TOP := gpu_fpga
 .PHONY: all synth pnr bit clean top stat \
         sim-top sim-top-alu sim-channel-wr sim-loop sim-outer-loop sim-sprite \
         sim-core-alu sim-addr-gen sim-blender sim-cache sim-channel \
-        sim-fetch sim-cond sim-host asm dis ch-pixel-alu
+        sim-fetch sim-cond sim-host dis ch-pixel-alu
 
 all: bit
 
@@ -25,8 +25,11 @@ $(BUILD):
 # ================================================================
 # CLI tools: asm / dis (без питона)
 # ================================================================
-asm: tools/asm.cpp tools/asm.h tools/isa.h | $(BUILD)
-	g++ -std=c++17 -O2 -I tools -o $(BUILD)/asm tools/asm.cpp
+
+$(BUILD)/asm: tools/asm.cpp tools/asm.h tools/isa.h | $(BUILD)
+	g++ -std=c++17 -O2 -I tools -o $@ $<
+
+asm: $(BUILD)/asm
 
 dis: tools/dis.cpp tools/disasm.h tools/isa.h | $(BUILD)
 	g++ -std=c++17 -O2 -I tools -o $(BUILD)/dis tools/dis.cpp
